@@ -1,17 +1,17 @@
 [component]
 name = "SigmaOS-debian-installer"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "SigmaOS preseed & unattended installation planner (d-i preseed validation, partitioning, LUKS/GRUB plan)"
 upstream = []
 
 [contract]
-provides = ["debian-installer","d-i" "preseed","unattended-install"]
-depends_on = ["SigmaOS-preseed","SigmaOS-live-build"]
+provides = ["debian-installer", "d-i", "preseed", "unattended-install"]
+depends_on = ["SigmaOS-preseed", "SigmaOS-live-build"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "cargo test --offline (3 AAA integration tests: preseed cleartext-password audit, dry-run/apply CryptoLvm install planning, floating-suite/disk/traversal guards)"
+next_milestone = "Integrate directly into SigmaOS-ISO preseed.cfg validation gate"

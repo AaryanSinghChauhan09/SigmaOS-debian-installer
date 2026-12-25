@@ -1,445 +1,256 @@
-//! SigmaOS-debian-installer — SigmaOS preseed & unattended installation planner (d-i preseed validation, partitioning, LUKS/GRUB plan)
-//!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
-
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+//! SigmaOS preseed & unattended installation planner (`SigmaOS-debian-installer`).
+//!
+//! Provides deterministic `d-i` preseed parsing and validation (rejecting
+//! hardcoded/default cleartext passwords and floating suites), partitioning /
+//! LUKS encryption / GRUB installation planning, and `--dry-run`/`--apply`
+//! preseed synthesis.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path};
+
+use thiserror::Error;
+
+/// Errors returned by `SigmaOS-debian-installer`.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum InstallerError {
+    /// Input path contains `..` traversal.
+    #[error("unsafe path rejected: {0}")]
+    UnsafePath(String),
+
+    /// Floating suite name (e.g. `stable`, `testing`) is disallowed.
+    #[error("floating suite '{0}' is disallowed; use a pinned suite")]
+    FloatingSuite(String),
+
+    /// Cleartext password or insecure default credential found in preseed.
+    #[error("security violation: cleartext password or insecure secret in '{0}'")]
+    InsecureCredential(String),
+
+    /// Validation or syntax error.
+    #[error("installer validation error: {0}")]
+    Validation(String),
+
+    /// I/O error.
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+/// Floating suite names rejected for reproducible installations.
+pub const FLOATING_SUITES: &[&str] = &["stable", "testing", "oldstable", "oldoldstable"];
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// Supported target partition layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionScheme {
+    /// Guided unencrypted single/atomic layout.
+    Regular,
+    /// Guided LVM layout.
+    Lvm,
+    /// Guided LUKS2 encrypted LVM layout.
+    CryptoLvm,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl PartitionScheme {
+    /// Parse scheme token (`regular`, `lvm`, `crypto`).
+    pub fn parse(raw: &str) -> Result<Self, InstallerError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "regular" => Ok(Self::Regular),
+            "lvm" => Ok(Self::Lvm),
+            "crypto" | "crypto-lvm" => Ok(Self::CryptoLvm),
+            other => Err(InstallerError::Validation(format!(
+                "unsupported partition scheme '{other}'"
+            ))),
         }
-        Ok(())
     }
 
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+    /// Canonical preseed `partman-auto/method` value.
+    pub fn partman_method(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Lvm => "lvm",
+            Self::CryptoLvm => "crypto",
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+    }
+}
+
+/// Parsed preseed key-value answer record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreseedEntry {
+    /// Owner component (e.g. `d-i`).
+    pub owner: String,
+    /// Question key (e.g. `mirror/suite`).
+    pub key: String,
+    /// Debconf type (`string`, `boolean`, `select`, `password`, etc.).
+    pub value_type: String,
+    /// Answer value.
+    pub value: String,
+}
+
+/// Install plan specification and step sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPlan {
+    /// Target block device (e.g. `/dev/vda`).
+    pub disk: String,
+    /// Pinned target suite.
+    pub suite: String,
+    /// Partitioning scheme.
+    pub scheme: PartitionScheme,
+    /// Whether UEFI mode is enabled.
+    pub uefi: bool,
+    /// Ordered installer stages.
+    pub stages: Vec<String>,
+    /// Whether execution was skipped due to `--dry-run`.
+    pub dry_run: bool,
+}
+
+/// Validate that a path contains no `..` parent traversal.
+pub fn validate_safe_path(path: &Path) -> Result<(), InstallerError> {
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(InstallerError::UnsafePath(path.display().to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a pinned suite name, rejecting floating suites.
+pub fn validate_suite(suite: &str) -> Result<(), InstallerError> {
+    let trimmed = suite.trim();
+    if trimmed.is_empty() {
+        return Err(InstallerError::Validation("suite cannot be empty".into()));
+    }
+    if FLOATING_SUITES.contains(&trimmed) {
+        return Err(InstallerError::FloatingSuite(trimmed.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate target disk device path.
+pub fn validate_disk_device(disk: &str) -> Result<(), InstallerError> {
+    let trimmed = disk.trim();
+    if !trimmed.starts_with("/dev/") || trimmed.contains("..") || trimmed.len() <= 5 {
+        return Err(InstallerError::Validation(format!(
+            "invalid block device '{trimmed}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse and security-audit a `d-i` preseed configuration string.
+pub fn parse_and_audit_preseed(input: &str) -> Result<Vec<PreseedEntry>, InstallerError> {
+    let mut entries = Vec::new();
+    for (idx, raw) in input.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(4, char::is_whitespace);
+        let owner = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InstallerError::Validation(format!("line {} missing owner", idx + 1)))?;
+        let key = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InstallerError::Validation(format!("line {} missing key", idx + 1)))?;
+        let value_type = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| InstallerError::Validation(format!("line {} missing type", idx + 1)))?;
+        let value = parts.next().unwrap_or("").trim().to_string();
+
+        if key.contains("password") && !key.contains("password-crypted") && !value.is_empty() {
+            return Err(InstallerError::InsecureCredential(key.to_string()));
+        }
+        if key == "mirror/suite" || key == "mirror/codename" {
+            validate_suite(&value)?;
+        }
+
+        entries.push(PreseedEntry {
+            owner: owner.to_string(),
+            key: key.to_string(),
+            value_type: value_type.to_string(),
+            value,
+        });
+    }
+    Ok(entries)
+}
+
+/// Render a secure, pinned `d-i` preseed configuration and optionally write it in `--apply` mode.
+pub fn plan_install(
+    disk: &str,
+    suite: &str,
+    scheme: PartitionScheme,
+    uefi: bool,
+    preseed_out: Option<&Path>,
+    dry_run: bool,
+) -> Result<(InstallPlan, String), InstallerError> {
+    validate_disk_device(disk)?;
+    validate_suite(suite)?;
+    if let Some(p) = preseed_out {
+        validate_safe_path(p)?;
     }
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
+    let mut kv = BTreeMap::new();
+    kv.insert("mirror/suite", suite.to_string());
+    kv.insert("partman-auto/disk", disk.to_string());
+    kv.insert("partman-auto/method", scheme.partman_method().to_string());
+    kv.insert(
+        "grub-installer/only_debian",
+        if uefi { "true" } else { "false" }.to_string(),
+    );
 
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
+    let preseed = format!(
+        "# SigmaOS unattended installer preseed\n\
+         d-i mirror/suite string {suite}\n\
+         d-i partman-auto/disk string {disk}\n\
+         d-i partman-auto/method string {method}\n\
+         d-i partman-auto/choose_recipe select atomic\n\
+         d-i passwd/root-login boolean false\n\
+         d-i grub-installer/only_debian boolean {only_deb}\n\
+         d-i grub-installer/bootdev string {disk}\n",
+        suite = kv["mirror/suite"],
+        disk = kv["partman-auto/disk"],
+        method = kv["partman-auto/method"],
+        only_deb = kv["grub-installer/only_debian"]
+    );
 
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+    if !dry_run {
+        if let Some(p) = preseed_out {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| InstallerError::Io(e.to_string()))?;
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            fs::write(p, &preseed).map_err(|e| InstallerError::Io(e.to_string()))?;
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+    let stages = vec![
+        format!("validate target disk {disk}"),
+        format!("partition disk using '{}' scheme", scheme.partman_method()),
+        format!("debootstrap pinned suite '{suite}'"),
+        format!(
+            "install bootloader ({}) on {disk}",
+            if uefi {
+                "UEFI shim-signed + GRUB"
+            } else {
+                "BIOS GRUB"
             }
-        }
-        Ok(())
-    }
+        ),
+    ];
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+    Ok((
+        InstallPlan {
+            disk: disk.to_string(),
+            suite: suite.to_string(),
+            scheme,
+            uefi,
+            stages,
+            dry_run,
+        },
+        preseed,
+    ))
 }
