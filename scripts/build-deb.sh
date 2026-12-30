@@ -73,9 +73,11 @@ Architecture: ${ARCH}
 Maintainer: SigmaOS Contributors <sigmaos@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: DEPENDS
-Description: SigmaOS unattended Debian installer planner
- generates preseed files and drives d-i installs
+Depends: libc6
+Description: unattended Debian-family installer planner
+ sigmaos-debian-installer generates preseed files and drives
+ automated installs: partitioning recipes, package selection, user
+ creation, and first-boot configuration for Debian-family targets.
 CTL
 
 mkdir -p "$OUT"
