@@ -8,18 +8,18 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-debian-installer
 - **Description:** SigmaOS preseed & unattended installation planner (d-i preseed validation, partitioning, LUKS/GRUB plan)
-- **Implementation:** Rust — 3 source file(s), ~482 LOC
+- **Implementation:** Rust — 3 source file(s), ~482 LOC + 2 shell script(s), ~183 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: scaffold SigmaOS-debian-installer component (2026-12-25)
-- **Working tree:** 12 uncommitted change(s)
+- **Last commit:** docs(wiki): add _Sidebar.md navigation generated from wiki pages (2027-01-01)
+- **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-debian-installer.git
 - **Unpushed commits:** 0
-- **Registry:** NOT in COMPONENTS.toml
-- **Interconnect:** **MISSING** `tools-sigmaos.sh`
+- **Registry:** declared in COMPONENTS.toml
+- **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** debian-installer, d-i, preseed, unattended-install
 - **Depends on:** SigmaOS-preseed, SigmaOS-live-build
 
