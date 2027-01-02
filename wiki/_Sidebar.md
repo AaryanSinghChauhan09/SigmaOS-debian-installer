@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [DEBIAN-INSTALLER_Wiki](DEBIAN-INSTALLER_Wiki.md) — SigmaOS-debian-installer Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-debian-installer — Development Plan
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-debian-installer — Regression Matrix
 - [SIGMAOS-DEBIAN-INSTALLER_Wiki](SIGMAOS-DEBIAN-INSTALLER_Wiki.md) — SigmaOS-SigmaOS-debian-installer Component Wiki
 
