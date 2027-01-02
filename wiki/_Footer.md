@@ -1,0 +1,1 @@
+**SigmaOS-debian-installer** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-debian-installer) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-debian-installer/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)

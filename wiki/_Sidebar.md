@@ -1,6 +1,6 @@
 ## SigmaOS-debian-installer
 
-- [Home](Home.md) — SigmaOS-debian-installer Wiki
+- [Home](Home.md)
 - [DEBIAN-INSTALLER_Wiki](DEBIAN-INSTALLER_Wiki.md) — SigmaOS-debian-installer Component Wiki
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-debian-installer — Regression Matrix
 - [SIGMAOS-DEBIAN-INSTALLER_Wiki](SIGMAOS-DEBIAN-INSTALLER_Wiki.md) — SigmaOS-SigmaOS-debian-installer Component Wiki
